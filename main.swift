@@ -1774,6 +1774,7 @@ struct FreeLayout: View {
     let now: Date
     let card: (Card, CGFloat) -> AnyView
     let status: String
+    var topInset: CGFloat = FreeLayout.top
     /// Alto real de cada tarjeta a tamaño 1, medido sin mostrarla
     @State private var heights: [Int: CGFloat] = [:]
 
@@ -1795,7 +1796,7 @@ struct FreeLayout: View {
     var body: some View {
         GeometryReader { g in
             let n = max(1, cards.count)
-            let W = g.size.width - 2 * FreeLayout.side, H = g.size.height - FreeLayout.top - 10
+            let W = g.size.width - 2 * FreeLayout.side, H = g.size.height - topInset - 10
             // Columnas que dan la mayor escala posible; la escala se aplica a letras, barras y personajes
             let best = (1...n).map { cols -> (Int, CGFloat) in
                 let sz = gridSize(cols)
@@ -1828,7 +1829,7 @@ struct FreeLayout: View {
                     Text(status).font(.system(size: max(8, 8.5 * k))).foregroundColor(.white.opacity(0.4))
                 }
                 .padding(.horizontal, FreeLayout.side)
-                .padding(.top, FreeLayout.top)
+                .padding(.top, topInset)
             }
             .frame(width: g.size.width, height: g.size.height, alignment: .topLeading)
             .clipped()
@@ -1911,7 +1912,7 @@ struct WidgetView: View {
         if model.updating { return "instalando versión nueva…" }
         if model.loading { return "actualizando…" }
         guard let d = model.lastUpdate else { return "" }
-        return "Actualizado \(hourText(d, now: now)) · toca para actualizar"
+        return "Actualizado \(hourText(d, now: now))" + (inPopover ? "" : " · toca para actualizar")
     }
 
     func headColor(_ c: Card) -> Color { c.hasData ? usageColor(c.level ?? 0) : .white.opacity(0.5) }
@@ -2034,7 +2035,7 @@ struct WidgetView: View {
 
         case .libre:
             FreeLayout(cards: cards, now: now, card: { c, k in AnyView(cardView(c, now, k: k)) },
-                       status: statusText(now))
+                       status: statusText(now), topInset: inPopover ? 8 : FreeLayout.top)
 
         case .horizontal:
             HStack(alignment: .top, spacing: 14 * z) {
@@ -2515,7 +2516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             // Los cuatro tamaños de la barra de menús, sobre fondo oscuro
             NSApp.appearance = NSAppearance(named: .darkAqua)
-            for level in 0...3 {
+            for level in 0...4 {
                 let t = self.statusTitle(level)
                 let sz = t.size()
                 let img = NSImage(size: NSSize(width: ceil(sz.width) + 16, height: 26))
@@ -2596,7 +2597,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Service.allCases.filter { s in panels.contains { $0.settings.cfg.services.contains(s) } }
     }
 
-    /// Tamaño en la barra: -1 automático; 0 completo, 1 compacto, 2 mínimo, 3 solo personaje
+    /// Tamaño en la barra: -1 automático; 0 completo, 1 compacto, 2 suscripciones, 3 solo Claude, 4 solo personaje
     var statusPref: Int {
         get { UserDefaults.standard.object(forKey: "statusSize") as? Int ?? -1 }
         set { UserDefaults.standard.set(newValue, forKey: "statusSize") }
@@ -2668,7 +2669,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self = self, self.statusItem != nil else { return }
             // Con la barra oculta (pantalla completa) no se puede saber si cabe: no se toca
             guard NSMenu.menuBarVisible() else { return }
-            if !self.statusVisible() && self.statusLevel < 3 {
+            if !self.statusVisible() && self.statusLevel < 4 {
                 self.statusLevel += 1
                 self.applyStatusTitle()
                 self.scheduleFitCheck()
@@ -2751,10 +2752,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 text(short(c))
             }
         case 2:
-            icon(Sprites.image(worst.service.sprite, row: Sprites.row(worst.level), frame: 0))
-            text(short(worst))
+            // Solo las suscripciones (Claude y ChatGPT)
+            let subs = cards.filter { !$0.service.isAPI && $0.service != .elevenlabs }
+            for (i, c) in (subs.isEmpty ? [worst] : subs).enumerated() {
+                if i > 0 { text(" ") }
+                icon(Sprites.image(c.service.sprite, row: Sprites.row(c.level), frame: 0))
+                text(short(c))
+            }
+        case 3:
+            // Solo Claude
+            let c = cards.first { $0.service == .claude } ?? worst
+            icon(Sprites.image(c.service.sprite, row: Sprites.row(c.level), frame: 0))
+            text(short(c))
         default:
-            icon(Sprites.image(worst.service.sprite, row: Sprites.row(worst.level), frame: 0))
+            let c = cards.first { $0.service == .claude } ?? worst
+            icon(Sprites.image(c.service.sprite, row: Sprites.row(c.level), frame: 0))
         }
         if title.length == 0 { text("Uso") }
         return title
@@ -2815,7 +2827,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         add("Mostrar siempre en la barra de menús", #selector(toggleMenuBarAction), on: menuBarOn)
         let sizeItem = NSMenuItem(title: "Tamaño en la barra", action: nil, keyEquivalent: "")
         let sizes = NSMenu()
-        for (t, v) in [("Automático (si no cabe, se encoge)", -1), ("Completo", 0), ("Compacto", 1), ("Mínimo", 2), ("Solo el personaje", 3)] {
+        for (t, v) in [("Automático (si no cabe, se encoge)", -1), ("Completo", 0), ("Compacto", 1), ("Solo Claude y ChatGPT", 2), ("Solo Claude", 3), ("Solo el personaje", 4)] {
             add(t, #selector(statusSizeAction(_:)), tag: v, on: statusPref == v, to: sizes)
         }
         sizeItem.submenu = sizes
