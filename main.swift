@@ -1718,6 +1718,48 @@ struct Controls: View {
     }
 }
 
+// MARK: Desplegable de la barra de menús
+
+struct PopoverView: View {
+    @ObservedObject var model: UsageModel
+    @ObservedObject var settings: PanelSettings
+    let actions: WidgetActions
+    let floatingShown: () -> Bool
+    let toggleFloating: () -> Void
+    let showMenu: () -> Void
+    @State private var tick = 0
+
+    func pill(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: { action(); tick += 1 }) {
+            HStack(spacing: 4) {
+                Image(systemName: icon).font(.system(size: 10, weight: .semibold))
+                Text(label).font(.system(size: 11, weight: .medium))
+            }
+            .padding(.horizontal, 9).padding(.vertical, 4)
+            .background(Capsule().fill(Color.white.opacity(0.12)))
+            .foregroundColor(.white.opacity(0.9))
+        }
+        .buttonStyle(.plain)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text("Uso de Claude").font(.system(size: 13, weight: .bold, design: .rounded)).foregroundColor(.white)
+                Spacer()
+                pill("arrow.clockwise", "Actualizar") { actions.refresh() }
+                let shown = floatingShown() || tick < 0
+                pill(shown ? "rectangle.slash" : "rectangle.on.rectangle", shown ? "Ocultar flotante" : "Ver flotante") { toggleFloating() }
+                pill("ellipsis.circle", "Opciones") { showMenu() }
+            }
+            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
+            WidgetView(model: model, settings: settings, actions: actions, onControlsRect: { _ in }, inPopover: true)
+        }
+        .frame(width: settings.cfg.width)
+        .background(Color(red: 0.11, green: 0.10, blue: 0.11).opacity(0.35))
+    }
+}
+
 // MARK: Formato libre
 
 /// Reparte las tarjetas en la cuadrícula que mejor llena la ventana y escala todo el contenido
@@ -1801,6 +1843,8 @@ struct WidgetView: View {
     @ObservedObject var settings: PanelSettings
     let actions: WidgetActions
     let onControlsRect: (CGRect) -> Void
+    /// Dentro del desplegable de la barra de menús: sin cristal, borde ni botones propios
+    var inPopover = false
 
     var services: [Service] { settings.cfg.services }
     var z: CGFloat { CGFloat(settings.cfg.zoom) }
@@ -1818,6 +1862,9 @@ struct WidgetView: View {
 
     var body: some View {
         TimelineView(.periodic(from: Date(), by: 20)) { ctx in
+          if inPopover {
+            content(ctx.date).frame(width: settings.cfg.width, height: settings.cfg.height)
+          } else {
             let radius: CGFloat = (settings.cfg.layout == .mini ? 23 : 22) * z
             let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
             let worst = services.compactMap { model.card($0).level }.max()
@@ -1856,6 +1903,7 @@ struct WidgetView: View {
                 }
                 .padding(1)
                 .contextMenu { menu }
+          }
         }
     }
 
@@ -2452,6 +2500,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     print("[captura] \(layout) \(img.size)")
                 }
             }
+            // Desplegable de la barra de menús
+            var pc = PanelConfig(layout: .libre); pc.width = 780; pc.height = 470
+            let pst = PanelSettings(pc)
+            let pop = PopoverView(model: self.model, settings: pst, actions: self.actions(for: self.panels[0]),
+                                  floatingShown: { true }, toggleFloating: {}, showMenu: {})
+                .background(Color(red: 0.16, green: 0.15, blue: 0.17))
+            let pr = ImageRenderer(content: pop)
+            pr.scale = 2
+            if let img = pr.nsImage, let tiff = img.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("desplegable.png"))
+                print("[captura] desplegable \(img.size)")
+            }
+            // Los cuatro tamaños de la barra de menús, sobre fondo oscuro
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+            for level in 0...3 {
+                let t = self.statusTitle(level)
+                let sz = t.size()
+                let img = NSImage(size: NSSize(width: ceil(sz.width) + 16, height: 26))
+                img.lockFocus()
+                NSColor(white: 0.12, alpha: 1).setFill()
+                NSRect(origin: .zero, size: img.size).fill()
+                t.draw(at: NSPoint(x: 8, y: (26 - sz.height) / 2))
+                img.unlockFocus()
+                if let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+                   let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("barra-\(level).png"))
+                    print("[captura] barra-\(level) ancho \(Int(sz.width))")
+                }
+            }
             fflush(stdout)
             exit(0)
         }
@@ -2518,31 +2596,111 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Service.allCases.filter { s in panels.contains { $0.settings.cfg.services.contains(s) } }
     }
 
+    /// Tamaño en la barra: -1 automático; 0 completo, 1 compacto, 2 mínimo, 3 solo personaje
+    var statusPref: Int {
+        get { UserDefaults.standard.object(forKey: "statusSize") as? Int ?? -1 }
+        set { UserDefaults.standard.set(newValue, forKey: "statusSize") }
+    }
+    var statusLevel = 0
+    var fitWork: DispatchWorkItem?
+    var statusObservers: [NSObjectProtocol] = []
+    lazy var popover: NSPopover = {
+        let p = NSPopover()
+        p.behavior = .transient
+        p.animates = true
+        p.appearance = NSAppearance(named: .darkAqua)
+        return p
+    }()
+    lazy var popoverSettings = PanelSettings(PanelConfig(layout: .libre))
+
     func updateStatusItem() {
         let wanted = menuBarOn || minimized
         if !wanted {
+            if popover.isShown { popover.performClose(nil) }
             if let item = statusItem { NSStatusBar.system.removeStatusItem(item) }
             statusItem = nil
             return
         }
         if statusItem == nil {
-            statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            item.autosaveName = "UsoDeClaude"
+            item.behavior = []   // que no se pueda quitar sin querer arrastrándolo fuera
+            item.isVisible = true // por si se quitó alguna vez arrastrándolo con ⌘
+            statusItem = item
+            if let b = item.button {
+                b.target = self
+                b.action = #selector(statusClicked(_:))
+                b.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            }
+            installStatusObservers()
+            refitStatus()
+            return
         }
-        let menu = NSMenu()
-        func add(_ title: String, _ sel: Selector) {
-            let i = NSMenuItem(title: title, action: sel, keyEquivalent: "")
-            i.target = self
-            menu.addItem(i)
-        }
-        add("Mostrar widgets  ⌃⌥⌘U", #selector(showAll))
-        add("Actualizar ahora", #selector(refreshAction))
-        add("Nuevo widget", #selector(newWidgetAction))
-        add(menuBarOn ? "✓ Mostrar siempre en la barra de menús" : "Mostrar siempre en la barra de menús", #selector(toggleMenuBarAction))
-        menu.addItem(.separator())
-        add("Salir", #selector(quitAction))
-        statusItem?.menu = menu
+        applyStatusTitle()
+        scheduleFitCheck()
+    }
 
+    // Si no cabe en la barra (muesca del MacBook, menús largos de otra app), macOS lo esconde sin avisar.
+    // Se comprueba si de verdad se ve y, si no, se pasa a una versión más pequeña.
+    func statusVisible() -> Bool {
+        guard let w = statusItem?.button?.window, let screen = w.screen else { return false }
+        if !w.occlusionState.contains(.visible) { return false }
+        let f = w.frame
+        if f.width < 2 || f.minX < screen.frame.minX - 1 || f.maxX > screen.frame.maxX + 1 { return false }
+        if #available(macOS 12.0, *), let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea, r.minX > l.maxX {
+            let notch = NSRect(x: screen.frame.minX + l.maxX, y: f.minY, width: r.minX - l.maxX, height: f.height)
+            if f.intersects(notch) { return false }
+        }
+        return true
+    }
+
+    /// Vuelve a probar desde el tamaño preferido (completo en automático)
+    func refitStatus() {
+        statusLevel = statusPref >= 0 ? statusPref : 0
+        applyStatusTitle()
+        scheduleFitCheck()
+    }
+
+    func scheduleFitCheck() {
+        guard statusPref < 0 else { return }
+        fitWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.statusItem != nil else { return }
+            // Con la barra oculta (pantalla completa) no se puede saber si cabe: no se toca
+            guard NSMenu.menuBarVisible() else { return }
+            if !self.statusVisible() && self.statusLevel < 3 {
+                self.statusLevel += 1
+                self.applyStatusTitle()
+                self.scheduleFitCheck()
+            }
+        }
+        fitWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    func installStatusObservers() {
+        guard statusObservers.isEmpty else { return }
+        let nc = NSWorkspace.shared.notificationCenter
+        // Al cambiar de app cambia el espacio libre de la barra: se vuelve a intentar el tamaño grande
+        statusObservers.append(nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refitStatus()
+        })
+        statusObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refitStatus()
+        })
+        Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in self?.refitStatus() }
+    }
+
+    func applyStatusTitle() {
         guard let button = statusItem?.button else { return }
+        button.image = nil
+        button.attributedTitle = statusTitle(statusLevel)
+        let services = shownServices.isEmpty ? [Service.claude] : shownServices
+        button.toolTip = services.map { model.card($0) }
+            .map { "\($0.service.title): " + ($0.hasData ? $0.compact : ($0.error ?? "sin datos")) }.joined(separator: "\n")
+    }
+
+    func statusTitle(_ level: Int) -> NSAttributedString {
         let font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
         let title = NSMutableAttributedString()
         func icon(_ img: NSImage?) {
@@ -2560,23 +2718,120 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .font: NSFont.systemFont(ofSize: 10, weight: .medium), .foregroundColor: NSColor.secondaryLabelColor]))
         }
         func pct(_ r: UsageRow?) -> String { r.map { "\(Int($0.percent.rounded()))%" } ?? "–" }
-        for (i, s) in shownServices.enumerated() {
-            let c = model.card(s)
-            if i > 0 { text("  ") }
-            icon(Sprites.image(s.sprite, row: Sprites.row(c.level), frame: 0))
-            if s.isAPI || s == .elevenlabs {
-                text(" " + (c.hasData ? c.short : "–"))
-            } else {
-                let rows = s == .claude ? model.rows : model.gptRows
-                small(" sem ")
-                text(pct(rows.first { $0.window >= 6 * 86400 }))
-                small(" 5h ")
-                text(pct(rows.first { $0.window < 6 * 86400 }))
+        let services = shownServices.isEmpty ? [Service.claude] : shownServices
+        let cards = services.map { model.card($0) }
+        // El que va peor: es el que manda en las versiones pequeñas
+        let worst = cards.filter { $0.hasData }.max { ($0.level ?? 0) < ($1.level ?? 0) } ?? cards[0]
+        func short(_ c: Card) -> String {
+            guard c.hasData else { return "–" }
+            if c.service.isAPI || c.service == .elevenlabs { return c.short }
+            return "\(Int((c.level ?? 0).rounded()))%"
+        }
+        switch level {
+        case 0:
+            for (i, c) in cards.enumerated() {
+                let s = c.service
+                if i > 0 { text("  ") }
+                icon(Sprites.image(s.sprite, row: Sprites.row(c.level), frame: 0))
+                if s.isAPI || s == .elevenlabs {
+                    text(" " + (c.hasData ? c.short : "–"))
+                } else {
+                    let rows = s == .claude ? model.rows : model.gptRows
+                    small(" sem ")
+                    text(pct(rows.first { $0.window >= 6 * 86400 }))
+                    small(" 5h ")
+                    text(pct(rows.first { $0.window < 6 * 86400 }))
+                }
             }
+        case 1:
+            // Un número por servicio: el más apurado de cada uno
+            for (i, c) in cards.enumerated() {
+                if i > 0 { text(" ") }
+                icon(Sprites.image(c.service.sprite, row: Sprites.row(c.level), frame: 0))
+                text(short(c))
+            }
+        case 2:
+            icon(Sprites.image(worst.service.sprite, row: Sprites.row(worst.level), frame: 0))
+            text(short(worst))
+        default:
+            icon(Sprites.image(worst.service.sprite, row: Sprites.row(worst.level), frame: 0))
         }
         if title.length == 0 { text("Uso") }
-        button.image = nil
-        button.attributedTitle = title
+        return title
+    }
+
+    @objc func statusClicked(_ sender: Any?) {
+        let e = NSApp.currentEvent
+        if e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true { showStatusMenu() } else { togglePopover() }
+    }
+
+    /// Clic: el widget entero, desplegado bajo la barra
+    func togglePopover() {
+        guard let b = statusItem?.button else { return }
+        if popover.isShown { popover.performClose(nil); return }
+        let vf = (b.window?.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var c = PanelConfig(layout: .libre)
+        c.services = shownServices.isEmpty ? Service.allCases : shownServices
+        let n = Double(c.services.count)
+        c.width = min(Double(vf.width) - 40, n >= 4 ? 780 : n >= 2 ? 540 : 300)
+        c.height = min(Double(vf.height) - 90, n >= 4 ? 470 : 330)
+        popoverSettings.cfg = c
+        if popover.contentViewController == nil, let first = panels.first {
+            let view = PopoverView(model: model, settings: popoverSettings, actions: actions(for: first),
+                                   floatingShown: { [weak self] in !(self?.minimized ?? true) },
+                                   toggleFloating: { [weak self] in
+                                       guard let self = self else { return }
+                                       if self.minimized { self.showAll() } else { self.minimize() }
+                                   },
+                                   showMenu: { [weak self] in
+                                       self?.popover.performClose(nil)
+                                       DispatchQueue.main.async { self?.showStatusMenu() }
+                                   })
+            popover.contentViewController = NSHostingController(rootView: view)
+        }
+        popover.contentSize = NSSize(width: c.width, height: c.height + 34)
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+        // Si el dato tiene más de un minuto, se pide otro al abrir
+        if let d = model.lastUpdate, Date().timeIntervalSince(d) > 60 { refreshAll() }
+    }
+
+    /// Clic derecho (o ⌃clic): las opciones
+    func showStatusMenu() {
+        guard let item = statusItem else { return }
+        let menu = NSMenu()
+        func add(_ title: String, _ sel: Selector, tag: Int = 0, on: Bool = false, to m: NSMenu? = nil) {
+            let i = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+            i.target = self
+            i.tag = tag
+            i.state = on ? .on : .off
+            (m ?? menu).addItem(i)
+        }
+        add("Ver el uso", #selector(popoverAction))
+        add(minimized ? "Mostrar widget flotante  ⌃⌥⌘U" : "Ocultar widget flotante", #selector(toggleFloatingAction))
+        add("Actualizar ahora", #selector(refreshAction))
+        add("Nuevo widget", #selector(newWidgetAction))
+        menu.addItem(.separator())
+        add("Mostrar siempre en la barra de menús", #selector(toggleMenuBarAction), on: menuBarOn)
+        let sizeItem = NSMenuItem(title: "Tamaño en la barra", action: nil, keyEquivalent: "")
+        let sizes = NSMenu()
+        for (t, v) in [("Automático (si no cabe, se encoge)", -1), ("Completo", 0), ("Compacto", 1), ("Mínimo", 2), ("Solo el personaje", 3)] {
+            add(t, #selector(statusSizeAction(_:)), tag: v, on: statusPref == v, to: sizes)
+        }
+        sizeItem.submenu = sizes
+        menu.addItem(sizeItem)
+        menu.addItem(.separator())
+        add("Salir", #selector(quitAction))
+        item.menu = menu
+        item.button?.performClick(nil)
+        item.menu = nil
+    }
+
+    @objc func popoverAction() { DispatchQueue.main.async { self.togglePopover() } }
+    @objc func toggleFloatingAction() { if minimized { showAll() } else { minimize() } }
+    @objc func statusSizeAction(_ sender: NSMenuItem) {
+        statusPref = sender.tag
+        refitStatus()
     }
 
     // MARK: Claves
