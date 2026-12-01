@@ -2682,14 +2682,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func installStatusObservers() {
         guard statusObservers.isEmpty else { return }
         let nc = NSWorkspace.shared.notificationCenter
-        // Al cambiar de app cambia el espacio libre de la barra: se vuelve a intentar el tamaño grande
+        // Al cambiar de app cambia el espacio libre de la barra (cada app tiene sus menús): si ya no cabe, se encoge
         statusObservers.append(nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.refitStatus()
+            self?.scheduleFitCheck()
         })
         statusObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             self?.refitStatus()
         })
-        Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in self?.refitStatus() }
+        // De vez en cuando prueba un tamaño más grande; si no cabe, vuelve al de antes al momento
+        Timer.scheduledTimer(withTimeInterval: 240, repeats: true) { [weak self] _ in self?.tryGrowStatus() }
+    }
+
+    func tryGrowStatus() {
+        guard statusPref < 0, statusLevel > 0, statusItem != nil, NSMenu.menuBarVisible(), !popover.isShown else { return }
+        let before = statusLevel
+        statusLevel -= 1
+        applyStatusTitle()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self = self, self.statusLevel == before - 1 else { return }
+            if !self.statusVisible() { self.statusLevel = before; self.applyStatusTitle() }
+        }
     }
 
     func applyStatusTitle() {
