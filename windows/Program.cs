@@ -65,6 +65,7 @@ namespace UsoDeClaude
         public List<string> Tray { get; set; } = new() { "claude", "gpt" };
         public bool OpenAISession { get; set; }
         public bool AddedEleven { get; set; }
+        public bool AddedEleven2 { get; set; }
 
         public static string Dir => IOPath.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UsoDeClaude");
         static string FilePath => IOPath.Combine(Dir, "ajustes.json");
@@ -1216,10 +1217,10 @@ namespace UsoDeClaude
                 st.Save();
             }
             // Una vez: ElevenLabs aparece en los widgets que ya mostraban las APIs
-            if (!st.AddedEleven)
+            if (!st.AddedEleven2)
             {
-                st.AddedEleven = true;
-                foreach (var c in st.Panels) if (c.Services.Contains("soniox") && !c.Services.Contains("elevenlabs")) c.Services.Add("elevenlabs");
+                st.AddedEleven2 = true;
+                foreach (var c in st.Panels) if (!c.Services.Contains("elevenlabs")) c.Services.Add("elevenlabs");
                 st.Save();
             }
             foreach (var c in st.Panels) Open(c);

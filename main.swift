@@ -2363,10 +2363,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let d = UserDefaults.standard
         if let data = d.data(forKey: "panels.v2"),
            var list = try? JSONDecoder().decode([PanelConfig].self, from: data), !list.isEmpty {
-            // Una vez: ElevenLabs aparece en los widgets que ya mostraban las APIs
-            if !d.bool(forKey: "added.elevenlabs") {
-                d.set(true, forKey: "added.elevenlabs")
-                for i in list.indices where list[i].services.contains(.soniox) && !list[i].services.contains(.elevenlabs) {
+            // Una vez: ElevenLabs aparece en todos los widgets que ya había (se quita en «Qué muestra este widget»)
+            if !d.bool(forKey: "added.elevenlabs2") {
+                d.set(true, forKey: "added.elevenlabs2")
+                for i in list.indices where !list[i].services.contains(.elevenlabs) {
                     list[i].services.append(.elevenlabs)
                 }
             }
@@ -2795,7 +2795,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if popover.isShown { popover.performClose(nil); return }
         let vf = (b.window?.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         var c = PanelConfig(layout: .libre)
-        c.services = shownServices.isEmpty ? Service.allCases : shownServices
+        c.services = Service.allCases   // el desplegable lo enseña todo
         let n = Double(c.services.count)
         c.width = min(Double(vf.width) - 40, n >= 4 ? 780 : n >= 2 ? 540 : 300)
         c.height = min(Double(vf.height) - 90, n >= 4 ? 470 : 330)

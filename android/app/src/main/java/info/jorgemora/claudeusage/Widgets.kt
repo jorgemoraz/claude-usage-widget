@@ -69,9 +69,9 @@ object Widgets {
     fun services(c: Context, id: Int): List<Service> {
         var s = prefs(c).getString("s_$id", null) ?: return Service.entries.toList()
         // Una vez: ElevenLabs aparece en los widgets que ya mostraban las APIs
-        if (!prefs(c).getBoolean("el_$id", false)) {
-            if (s.contains("soniox") && !s.contains("elevenlabs")) s += ",elevenlabs"
-            prefs(c).edit().putString("s_$id", s).putBoolean("el_$id", true).apply()
+        if (!prefs(c).getBoolean("el2_$id", false)) {
+            if (!s.contains("elevenlabs")) s += ",elevenlabs"
+            prefs(c).edit().putString("s_$id", s).putBoolean("el2_$id", true).apply()
         }
         return s.split(",").mapNotNull { Service.from(it) }.ifEmpty { Service.entries.toList() }
     }
