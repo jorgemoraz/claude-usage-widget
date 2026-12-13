@@ -2346,6 +2346,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onChange = { [weak self] in
             self?.panels.forEach { $0.contentChanged() }
             self?.updateStatusItem()
+            self?.writeSnapshot()
+        }
+        // La página de Claude (artifact) pide actualizar dejando un archivo «refrescar»
+        Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            let f = Updater.support.appendingPathComponent("refrescar")
+            if FileManager.default.fileExists(atPath: f.path) {
+                try? FileManager.default.removeItem(at: f)
+                self?.refreshAll()
+            }
         }
         WebSession.shared.onLogin = { [weak self] in self?.model.refresh() }
         PlatformSession.shared.onLogin = { [weak self] in self?.model.refreshAPIs(force: true) }
@@ -2856,6 +2865,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func statusSizeAction(_ sender: NSMenuItem) {
         statusPref = sender.tag
         refitStatus()
+    }
+
+    // MARK: Instantánea para la página de Claude
+
+    /// Guarda en ~/Library/Application Support/ClaudeUsage/estado.json lo mismo que pinta el widget,
+    /// para que el artifact instalado como app de escritorio lo lea
+    func writeSnapshot() {
+        let now = Date()
+        func ms(_ d: Date?) -> Any { d.map { Int($0.timeIntervalSince1970 * 1000) } ?? NSNull() }
+        let services: [[String: Any]] = Service.allCases.map { s in
+            let c = model.card(s)
+            return [
+                "key": s.rawValue, "title": s.title, "sprite": s.sprite, "isAPI": s.isAPI,
+                "hasData": c.hasData, "level": c.level ?? NSNull(), "headline": c.headline, "caption": c.caption,
+                "short": c.short, "compact": c.compact, "phrase": phrase(c, now), "error": c.error ?? NSNull(),
+                "lines": c.lines.map { l -> [String: Any] in
+                    ["label": l.label, "value": l.value, "percent": l.percent ?? NSNull(),
+                     "reset": ms(l.reset), "window": l.window ?? NSNull()]
+                },
+            ]
+        }
+        let o: [String: Any] = ["updated": ms(model.lastUpdate), "written": ms(now), "loading": model.loading,
+                                "version": Updater.installed ?? "", "services": services]
+        guard let data = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted]) else { return }
+        try? FileManager.default.createDirectory(at: Updater.support, withIntermediateDirectories: true)
+        try? data.write(to: Updater.support.appendingPathComponent("estado.json"), options: .atomic)
     }
 
     // MARK: Claves
