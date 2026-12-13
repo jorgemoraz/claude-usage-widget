@@ -2891,7 +2891,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let data = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted]) else { return }
         try? FileManager.default.createDirectory(at: Updater.support, withIntermediateDirectories: true)
         try? data.write(to: Updater.support.appendingPathComponent("estado.json"), options: .atomic)
+        // Copia en Google Drive (si está Drive para escritorio): así la página de Claude lo lee desde
+        // cualquier ordenador, con el conector de Drive, sin instalar nada. Como mucho una vez por minuto.
+        if now.timeIntervalSince(lastDriveWrite) > 55 || model.loading == false && lastDriveWrite == .distantPast {
+            lastDriveWrite = now
+            let cloud = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/CloudStorage")
+            let drives = ((try? FileManager.default.contentsOfDirectory(atPath: cloud.path)) ?? []).filter { $0.hasPrefix("GoogleDrive-") }
+            for d in drives {
+                for root in ["Mi unidad", "My Drive"] {
+                    let dir = cloud.appendingPathComponent(d).appendingPathComponent(root)
+                    if FileManager.default.fileExists(atPath: dir.path) {
+                        try? data.write(to: dir.appendingPathComponent("uso-de-claude-estado.json"), options: .atomic)
+                    }
+                }
+            }
+        }
     }
+    var lastDriveWrite = Date.distantPast
 
     // MARK: Claves
 
