@@ -1823,31 +1823,45 @@ enum Columns {
         col.reduce(0) { $0 + heights[$1] } + CGFloat(max(0, col.count - 1)) * gap
     }
 
-    /// Parte las tarjetas en `cols` columnas contiguas de modo que la más alta sea lo más baja posible
+    /// Reparte las tarjetas en `cols` columnas probando todas las combinaciones (son pocas): gana la que deja
+    /// la columna más alta lo más baja posible; a igualdad, la que menos obliga a estirar una tarjeta y la más ordenada.
+    /// Dentro de cada columna se respeta el orden, y las columnas van por su primera tarjeta.
     static func split(_ heights: [CGFloat], _ cols: Int, gap: CGFloat) -> [[Int]] {
         let n = heights.count
         guard n > 0 else { return [] }
         let c = max(1, min(cols, n))
-        func span(_ a: Int, _ b: Int) -> CGFloat { height(Array(a..<b), heights, gap: gap) }
-        var best = Array(repeating: Array(repeating: CGFloat.infinity, count: c + 1), count: n + 1)
-        var cut = Array(repeating: Array(repeating: 0, count: c + 1), count: n + 1)
-        best[0][0] = 0
-        for j in 1...c {
-            for i in j...n {
-                for p in (j - 1)..<i where best[p][j - 1] < CGFloat.infinity {
-                    let v = max(best[p][j - 1], span(p, i))
-                    if v < best[i][j] - 0.01 { best[i][j] = v; cut[i][j] = p }
+        var best: [[Int]] = []
+        var bestTall = CGFloat.infinity, bestStretch = CGFloat.infinity, bestMess = Int.max
+        var cur: [[Int]] = []
+        func rec(_ i: Int) {
+            if n - i < c - cur.count { return }   // no quedan tarjetas para abrir las columnas que faltan
+            if i == n {
+                let hs = cur.map { height($0, heights, gap: gap) }
+                let tall = hs.max() ?? 0
+                var stretch: CGFloat = 0
+                var mess = 0
+                for (col, h) in zip(cur, hs) {
+                    stretch = max(stretch, (tall - h) / CGFloat(col.count))
+                    mess += (col.last ?? 0) - (col.first ?? 0) - (col.count - 1)
                 }
+                let better: Bool
+                if tall < bestTall - 0.5 { better = true }
+                else if tall > bestTall + 0.5 { better = false }
+                else if stretch < bestStretch - 0.5 { better = true }
+                else if stretch > bestStretch + 0.5 { better = false }
+                else { better = mess < bestMess }
+                if better { best = cur; bestTall = tall; bestStretch = stretch; bestMess = mess }
+                return
+            }
+            for j in 0..<cur.count {
+                cur[j].append(i); rec(i + 1); cur[j].removeLast()
+            }
+            if cur.count < c {
+                cur.append([i]); rec(i + 1); cur.removeLast()
             }
         }
-        var out: [[Int]] = []
-        var i = n
-        for j in stride(from: c, through: 1, by: -1) {
-            let p = cut[i][j]
-            out.insert(Array(p..<i), at: 0)
-            i = p
-        }
-        return out
+        rec(0)
+        return best
     }
 }
 
@@ -2854,6 +2868,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             popShot("desplegable")
+            let keep = (self.model.anthropic, self.model.eleven, self.model.soniox, self.model.openai)
             self.model.anthropic = nil
             self.model.eleven = nil
             self.model.notSetUp = [.anthropic, .elevenlabs]
@@ -2862,6 +2877,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.model.openai = nil
             self.model.notSetUp = [.anthropic, .elevenlabs, .soniox, .openai]
             popShot("desplegable-2")
+            (self.model.anthropic, self.model.eleven, self.model.soniox, self.model.openai) = keep
+            self.model.notSetUp = []
             // Los cuatro tamaños de la barra de menús, sobre fondo oscuro
             NSApp.appearance = NSAppearance(named: .darkAqua)
             for level in 0...4 {
@@ -3080,7 +3097,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         func pct(_ r: UsageRow?) -> String { r.map { "\(Int($0.percent.rounded()))%" } ?? "–" }
         let services = shownServices.isEmpty ? [Service.claude] : shownServices
-        let cards = services.map { model.card($0) }
+        let everyCard = services.map { model.card($0) }
+        let connected = everyCard.filter { $0.hasData || !model.notSetUp.contains($0.service) }
+        let cards = connected.isEmpty ? everyCard : connected
         // El que va peor: es el que manda en las versiones pequeñas
         let worst = cards.filter { $0.hasData }.max { ($0.level ?? 0) < ($1.level ?? 0) } ?? cards[0]
         func short(_ c: Card) -> String {
