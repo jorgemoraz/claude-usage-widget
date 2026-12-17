@@ -675,7 +675,7 @@ enum Secret {
     /// Para los mensajes de error: solo el principio, nunca la clave entera
     static func hint(_ account: String) -> String {
         guard let k = read(account) else { return "ninguna" }
-        return String(k.prefix(k.hasPrefix("snx_") ? 9 : 4)) + "…"
+        return String(k.prefix(k.hasPrefix("snx_") ? 9 : k.hasPrefix("sk-ant-") ? 12 : 4)) + "…"
     }
 }
 
@@ -704,6 +704,7 @@ struct Wallet: Equatable {
     var granted: Double?        // total cargado
     var month: Double?          // gastado este mes
     var budget: Double?         // tope del mes, si lo hay
+    var today: Double?          // gastado hoy
     var source = ""
 
     /// 0–100: cuánto se ha consumido. Decide el humor del personaje.
@@ -716,7 +717,7 @@ struct Wallet: Equatable {
 }
 
 enum APIError: LocalizedError {
-    case noKey(String), needLogin(String), http(String, Int), badData(String), badKey
+    case noKey(String), needLogin(String), http(String, Int), badData(String), badKey, setup(String), message(String)
     var errorDescription: String? {
         switch self {
         case .noKey(let s): return "Falta la clave de \(s): clic derecho › Clave de la API de \(s)…"
@@ -724,6 +725,14 @@ enum APIError: LocalizedError {
         case .http(let s, let c): return "\(s) respondió con un error \(c)."
         case .badData(let s): return "Respuesta inesperada de \(s)."
         case .badKey: return "Esa es una clave de proyecto. Soniox pide una de organización (snx_org_…): Settings › Organization API keys."
+        case .setup(let s), .message(let s): return s
+        }
+    }
+    /// Falta conectarlo (clave o sesión): no es un fallo, es que aún no se ha configurado
+    var isSetup: Bool {
+        switch self {
+        case .noKey, .needLogin, .setup: return true
+        default: return false
         }
     }
 }
@@ -774,6 +783,63 @@ enum SonioxAPI {
                 done(.success(w))
             }
         }
+    }
+}
+
+/// API de Claude (Anthropic): gasto del mes y de hoy con la API oficial de administración (cost_report).
+/// Pide una clave de administrador (sk-ant-admin…), que solo existe en cuentas de organización.
+/// Anthropic no da el saldo de créditos por API.
+enum AnthropicAPI {
+    static let account = "anthropic"
+    static var key: String? { Secret.read(account) }
+
+    static func fetch(_ done: @escaping (Result<Wallet, Error>) -> Void) {
+        guard let k = key else {
+            return done(.failure(APIError.setup("Falta la clave de administrador de la API de Claude: clic derecho › Clave de la API de Claude…")))
+        }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC") ?? .current
+        let now = Date()
+        let start = cal.date(from: cal.dateComponents([.year, .month], from: now)) ?? now
+        let today = cal.startOfDay(for: now)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        var total = 0.0, todayTotal = 0.0, pages = 0
+
+        func page(_ token: String?) {
+            var comps = URLComponents(string: "https://api.anthropic.com/v1/organizations/cost_report")!
+            comps.queryItems = [URLQueryItem(name: "starting_at", value: iso.string(from: start)),
+                                URLQueryItem(name: "limit", value: "31")]
+            if let t = token { comps.queryItems?.append(URLQueryItem(name: "page", value: t)) }
+            guard let url = comps.url else { return done(.failure(APIError.badData("la API de Claude"))) }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+            req.setValue(k, forHTTPHeaderField: "x-api-key")
+            req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            URLSession.shared.dataTask(with: req) { data, resp, err in
+                if let err = err { return done(.failure(err)) }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard code == 200, let data = data,
+                      let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let buckets = o["data"] as? [[String: Any]] else {
+                    if code == 401 || code == 403 {
+                        return done(.failure(APIError.message("La API de Claude no acepta la clave (\(Secret.hint(account))): tiene que ser de administrador (sk-ant-admin…). Error \(code).")))
+                    }
+                    return done(.failure(code == 200 ? APIError.badData("la API de Claude") : APIError.http("La API de Claude", code)))
+                }
+                // Los importes vienen en céntimos, como texto
+                for b in buckets {
+                    var sum = 0.0
+                    for r in b["results"] as? [[String: Any]] ?? [] { sum += (dnum(r["amount"]) ?? 0) / 100 }
+                    total += sum
+                    if let t = b["starting_at"] as? String, let d = iso.date(from: t), d >= today { todayTotal += sum }
+                }
+                pages += 1
+                if (o["has_more"] as? Bool) == true, let next = o["next_page"] as? String, pages < 4 { return page(next) }
+                done(.success(Wallet(month: total, today: todayTotal, source: "Anthropic")))
+            }.resume()
+        }
+        page(nil)
     }
 }
 
@@ -1001,6 +1067,14 @@ final class UsageModel: ObservableObject {
     @Published var sonioxError: String?
     @Published var eleven: ElevenCredits?
     @Published var elevenError: String?
+    @Published var anthropic: Wallet?
+    @Published var anthropicError: String?
+    /// Servicios que aún no se han conectado (falta la clave o la sesión): el desplegable no les da tarjeta
+    @Published var notSetUp: Set<Service> = []
+
+    func mark(_ s: Service, _ e: Error?) {
+        if let a = e as? APIError, a.isSetup { notSetUp.insert(s) } else { notSetUp.remove(s) }
+    }
 
     var onChange: (() -> Void)?
     private var timer: Timer?
@@ -1041,8 +1115,8 @@ final class UsageModel: ObservableObject {
         ElevenAPI.fetch { r in
             DispatchQueue.main.async {
                 switch r {
-                case .success(let c): self.eleven = c; self.elevenError = nil
-                case .failure(let e): self.elevenError = e.localizedDescription
+                case .success(let c): self.eleven = c; self.elevenError = nil; self.mark(.elevenlabs, nil)
+                case .failure(let e): self.elevenError = e.localizedDescription; self.mark(.elevenlabs, e)
                 }
                 self.onChange?()
             }
@@ -1050,8 +1124,8 @@ final class UsageModel: ObservableObject {
         SonioxAPI.fetch { r in
             DispatchQueue.main.async {
                 switch r {
-                case .success(let w): self.soniox = w; self.sonioxError = nil
-                case .failure(let e): self.sonioxError = e.localizedDescription
+                case .success(let w): self.soniox = w; self.sonioxError = nil; self.mark(.soniox, nil)
+                case .failure(let e): self.sonioxError = e.localizedDescription; self.mark(.soniox, e)
                 }
                 self.onChange?()
             }
@@ -1059,8 +1133,17 @@ final class UsageModel: ObservableObject {
         PlatformSession.shared.fetchWallet { r in
             DispatchQueue.main.async {
                 switch r {
-                case .success(let w): self.openai = w; self.openaiError = nil
-                case .failure(let e): self.openaiError = e.localizedDescription
+                case .success(let w): self.openai = w; self.openaiError = nil; self.mark(.openai, nil)
+                case .failure(let e): self.openaiError = e.localizedDescription; self.mark(.openai, e)
+                }
+                self.onChange?()
+            }
+        }
+        AnthropicAPI.fetch { r in
+            DispatchQueue.main.async {
+                switch r {
+                case .success(let w): self.anthropic = w; self.anthropicError = nil; self.mark(.anthropic, nil)
+                case .failure(let e): self.anthropicError = e.localizedDescription; self.mark(.anthropic, e)
                 }
                 self.onChange?()
             }
@@ -1072,8 +1155,10 @@ final class UsageModel: ObservableObject {
             CodexAPI.fetch { r in
                 DispatchQueue.main.async {
                     switch r {
-                    case .success(let rows): self.gptRows = rows; self.gptError = nil
-                    case .failure(let e): self.gptError = e.localizedDescription
+                    case .success(let rows): self.gptRows = rows; self.gptError = nil; self.notSetUp.remove(.chatgpt)
+                    case .failure(let e):
+                        self.gptError = e.localizedDescription
+                        if case CodexAPI.CodexError.noLogin = e { self.notSetUp.insert(.chatgpt) } else { self.notSetUp.remove(.chatgpt) }
                     }
                     self.onChange?()
                 }
@@ -1226,11 +1311,12 @@ struct GlassBackground: NSViewRepresentable {
 // MARK: - Servicios
 
 enum Service: String, CaseIterable, Codable, Identifiable {
-    case claude, chatgpt, openai, soniox, elevenlabs
+    case claude, anthropic, chatgpt, openai, soniox, elevenlabs
     var id: String { rawValue }
     var title: String {
         switch self {
         case .claude: return "Claude"
+        case .anthropic: return "API Claude"
         case .chatgpt: return "ChatGPT"
         case .openai: return "API OpenAI"
         case .soniox: return "API Soniox"
@@ -1240,6 +1326,7 @@ enum Service: String, CaseIterable, Codable, Identifiable {
     var short: String {
         switch self {
         case .claude: return "Claude"
+        case .anthropic: return "API Cl."
         case .chatgpt: return "GPT"
         case .openai: return "OpenAI"
         case .soniox: return "Soniox"
@@ -1248,16 +1335,16 @@ enum Service: String, CaseIterable, Codable, Identifiable {
     }
     var sprite: String {
         switch self {
-        case .claude: return "claude"
+        case .claude, .anthropic: return "claude"
         case .chatgpt, .openai: return "chatgpt"
         case .soniox: return "soniox"
         case .elevenlabs: return "elevenlabs"
         }
     }
-    var isAPI: Bool { self == .openai || self == .soniox }
+    var isAPI: Bool { self == .openai || self == .soniox || self == .anthropic }
     var nsColor: NSColor {
         switch self {
-        case .claude: return NSColor(red: 0.96, green: 0.52, blue: 0.30, alpha: 1)
+        case .claude, .anthropic: return NSColor(red: 0.96, green: 0.52, blue: 0.30, alpha: 1)
         case .chatgpt, .openai: return NSColor(red: 0.42, green: 0.86, blue: 0.72, alpha: 1)
         case .soniox: return NSColor(red: 0.33, green: 0.68, blue: 1.0, alpha: 1)
         case .elevenlabs: return NSColor(red: 0.66, green: 0.52, blue: 1.0, alpha: 1)
@@ -1306,6 +1393,7 @@ extension UsageModel {
         switch s {
         case .claude: return subscriptionCard(s, rows, error)
         case .chatgpt: return subscriptionCard(s, gptRows, gptError)
+        case .anthropic: return apiCard(s, anthropic ?? moniWallet("anthropic"), anthropicError)
         case .openai: return apiCard(s, openai ?? moniWallet("openai"), openaiError)
         case .soniox: return apiCard(s, soniox ?? moniWallet("soniox"), sonioxError)
         case .elevenlabs: return creditsCard(s, eleven, elevenError)
@@ -1382,10 +1470,15 @@ extension UsageModel {
                 c.lines.append(CardLine(id: "mes", label: "Gastado este mes", percent: min(100, 100 * m / b),
                                         value: "\(dollars(m)) de \(dollars(b))", reset: nil, window: nil,
                                         shortLabel: "Mes", shortValue: dollars(m)))
-            } else {
+            } else if w.available != nil {
+                // Con el saldo en grande, el gasto del mes va en su línea (si no, ya es el titular)
                 c.lines.append(CardLine(id: "mes", label: "Gastado este mes", percent: nil, value: dollars(m), reset: nil, window: nil,
                                         shortLabel: "Mes"))
             }
+        }
+        if let t = w.today {
+            c.lines.append(CardLine(id: "hoy", label: "Gastado hoy", percent: nil, value: dollars(t), reset: nil, window: nil,
+                                    shortLabel: "Hoy"))
         }
         if w.available == nil, w.source == "Moni" {
             c.lines.append(CardLine(id: "nota", label: "Saldo", percent: nil, value: "sin conectar", reset: nil, window: nil))
@@ -1429,7 +1522,10 @@ func phrase(_ c: Card, _ now: Date) -> String {
     if let r = c.exhaustedUntil { return "Fuera de combate · vuelve a las \(hourText(r, now: now))" }
     let row = Sprites.row(c.level)
     let list: [String]
-    if c.service.isAPI {
+    if c.service.isAPI, c.level == nil {
+        // Solo se sabe el gasto, no el saldo: nada de presumir de cartera
+        list = ["Llevo la cuenta", "Apuntando el gasto"]
+    } else if c.service.isAPI {
         list = [["Cartera sana", "Hay saldo de sobra", "Gasta tranquilo"],
                 ["Ojo con el gasto", "Gasta con cabeza"],
                 ["Recarga pronto", "El saldo baja rápido"],
@@ -1669,6 +1765,7 @@ struct WidgetActions {
     let loginOpenAI: () -> Void
     let sonioxKey: () -> Void
     let elevenKey: () -> Void
+    let anthropicKey: () -> Void
     let setKey: () -> Void
     let clearKey: () -> Void
     let quit: () -> Void
@@ -1718,8 +1815,145 @@ struct Controls: View {
     }
 }
 
+// MARK: Reparto en columnas
+
+/// Las tarjetas van en su orden, apiladas sin huecos, en columnas lo más igualadas posible
+enum Columns {
+    static func height(_ col: [Int], _ heights: [CGFloat], gap: CGFloat) -> CGFloat {
+        col.reduce(0) { $0 + heights[$1] } + CGFloat(max(0, col.count - 1)) * gap
+    }
+
+    /// Parte las tarjetas en `cols` columnas contiguas de modo que la más alta sea lo más baja posible
+    static func split(_ heights: [CGFloat], _ cols: Int, gap: CGFloat) -> [[Int]] {
+        let n = heights.count
+        guard n > 0 else { return [] }
+        let c = max(1, min(cols, n))
+        func span(_ a: Int, _ b: Int) -> CGFloat { height(Array(a..<b), heights, gap: gap) }
+        var best = Array(repeating: Array(repeating: CGFloat.infinity, count: c + 1), count: n + 1)
+        var cut = Array(repeating: Array(repeating: 0, count: c + 1), count: n + 1)
+        best[0][0] = 0
+        for j in 1...c {
+            for i in j...n {
+                for p in (j - 1)..<i where best[p][j - 1] < CGFloat.infinity {
+                    let v = max(best[p][j - 1], span(p, i))
+                    if v < best[i][j] - 0.01 { best[i][j] = v; cut[i][j] = p }
+                }
+            }
+        }
+        var out: [[Int]] = []
+        var i = n
+        for j in stride(from: c, through: 1, by: -1) {
+            let p = cut[i][j]
+            out.insert(Array(p..<i), at: 0)
+            i = p
+        }
+        return out
+    }
+}
+
+/// 0 tarjeta · 1 franja de arriba (cabecera) · 2 franja de abajo (pie)
+struct BandKey: LayoutValueKey { static let defaultValue = 0 }
+
+/// Mosaico del desplegable: elige cuántas columnas dejan menos hueco, apila las tarjetas y estira un poco
+/// las de las columnas cortas para que todas acaben a la misma altura. Su tamaño es el de su contenido.
+struct MasonryLayout: Layout {
+    var tileWidth: CGFloat
+    var gap: CGFloat
+    var bandGap: CGFloat = 9
+    var maxColumns: Int
+    var maxHeight: CGFloat
+
+    struct Plan {
+        var top: [Int] = [], bottom: [Int] = [], tiles: [Int] = []
+        var heights: [CGFloat] = []     // alto natural de cada tarjeta, en el orden de tiles
+        var columns: [[Int]] = []       // posiciones dentro de tiles
+        var width: CGFloat = 0, gridHeight: CGFloat = 0
+    }
+
+    func plan(_ subviews: Subviews) -> Plan {
+        var p = Plan()
+        for (i, v) in subviews.enumerated() {
+            switch v[BandKey.self] {
+            case 1: p.top.append(i)
+            case 2: p.bottom.append(i)
+            default: p.tiles.append(i)
+            }
+        }
+        p.heights = p.tiles.map { subviews[$0].sizeThatFits(ProposedViewSize(width: tileWidth, height: nil)).height }
+        p.width = tileWidth
+        let n = p.heights.count
+        guard n > 0 else { return p }
+        var bestScore = CGFloat.infinity
+        for c in 1...max(1, min(n, maxColumns)) {
+            let split = Columns.split(p.heights, c, gap: gap)
+            let colH = split.map { Columns.height($0, p.heights, gap: gap) }
+            let tall = colH.max() ?? 0
+            let wide = CGFloat(c) * tileWidth + CGFloat(c - 1) * gap
+            // Hueco que quedaría bajo las columnas cortas, más un castigo si sale muy alto o muy apaisado
+            var score = colH.reduce(0) { $0 + (tall - $1) } / (CGFloat(c) * max(1, tall))
+            let aspect = wide / max(1, tall)
+            if aspect < 1.15 { score += (1.15 - aspect) * 0.6 }
+            if aspect > 3.2 { score += (aspect - 3.2) * 0.15 }
+            if tall > maxHeight { score += (tall - maxHeight) / max(1, maxHeight) * 3 }
+            if score < bestScore - 0.0001 {
+                bestScore = score
+                p.columns = split
+                p.width = wide
+                p.gridHeight = tall
+            }
+        }
+        return p
+    }
+
+    func bandHeight(_ v: LayoutSubview, _ width: CGFloat) -> CGFloat {
+        v.sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let p = plan(subviews)
+        var h = p.gridHeight
+        for i in p.top + p.bottom { h += bandHeight(subviews[i], p.width) + bandGap }
+        return CGSize(width: p.width, height: h)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let p = plan(subviews)
+        var y = bounds.minY
+        for i in p.top {
+            let h = bandHeight(subviews[i], p.width)
+            subviews[i].place(at: CGPoint(x: bounds.minX, y: y), anchor: .topLeading,
+                              proposal: ProposedViewSize(width: p.width, height: h))
+            y += h + bandGap
+        }
+        var bottom = bounds.maxY
+        for i in p.bottom.reversed() {
+            let h = bandHeight(subviews[i], p.width)
+            bottom -= h
+            subviews[i].place(at: CGPoint(x: bounds.minX, y: bottom), anchor: .topLeading,
+                              proposal: ProposedViewSize(width: p.width, height: h))
+            bottom -= bandGap
+        }
+        let gridH = max(p.gridHeight, bottom - y)
+        for (ci, col) in p.columns.enumerated() {
+            let natural = Columns.height(col, p.heights, gap: gap)
+            // Lo que le falta a la columna para llegar abajo se reparte entre sus tarjetas
+            let extra = max(0, gridH - natural) / CGFloat(max(1, col.count))
+            let x = bounds.minX + CGFloat(ci) * (tileWidth + gap)
+            var cy = y
+            for t in col {
+                let h = p.heights[t] + extra
+                subviews[p.tiles[t]].place(at: CGPoint(x: x, y: cy), anchor: .topLeading,
+                                           proposal: ProposedViewSize(width: tileWidth, height: h))
+                cy += h + gap
+            }
+        }
+    }
+}
+
 // MARK: Desplegable de la barra de menús
 
+/// Lo que sale al pulsar en la barra de menús: una tarjeta por servicio conectado, en mosaico y sin huecos.
+/// No tiene tamaño fijo: mide lo que mide su contenido (settings.cfg.width/height es solo lo máximo que cabe en pantalla).
 struct PopoverView: View {
     @ObservedObject var model: UsageModel
     @ObservedObject var settings: PanelSettings
@@ -1729,33 +1963,91 @@ struct PopoverView: View {
     let showMenu: () -> Void
     @State private var tick = 0
 
-    func pill(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
+    static let cardW: CGFloat = 236, pad: CGFloat = 10, gap: CGFloat = 8, margin: CGFloat = 12
+    static var tileW: CGFloat { cardW + 2 * pad }
+
+    func pill(_ icon: String, _ label: String, text: Bool, _ action: @escaping () -> Void) -> some View {
         Button(action: { action(); tick += 1 }) {
             HStack(spacing: 4) {
                 Image(systemName: icon).font(.system(size: 10, weight: .semibold))
-                Text(label).font(.system(size: 11, weight: .medium))
+                if text { Text(label).font(.system(size: 11, weight: .medium)).lineLimit(1).fixedSize() }
             }
-            .padding(.horizontal, 9).padding(.vertical, 4)
+            .padding(.horizontal, text ? 9 : 7).padding(.vertical, 4)
+            .frame(height: 22)
             .background(Capsule().fill(Color.white.opacity(0.12)))
             .foregroundColor(.white.opacity(0.9))
         }
         .buttonStyle(.plain)
+        .help(label)
+    }
+
+    func status(_ now: Date) -> String {
+        if model.updating { return "instalando versión nueva…" }
+        if model.loading { return "actualizando…" }
+        guard let d = model.lastUpdate else { return "" }
+        return "actualizado \(hourText(d, now: now))"
+    }
+
+    func header(_ now: Date, text: Bool) -> some View {
+        HStack(spacing: 6) {
+            Text("Uso de Claude").font(.system(size: 13, weight: .bold, design: .rounded)).foregroundColor(.white)
+                .lineLimit(1).fixedSize()
+            if text {
+                Text(status(now)).font(.system(size: 10)).foregroundColor(.white.opacity(0.45)).lineLimit(1).fixedSize()
+            }
+            Spacer(minLength: 10)
+            pill("arrow.clockwise", "Actualizar", text: text) { actions.refresh() }
+            let shown = floatingShown() || tick < 0
+            pill(shown ? "rectangle.slash" : "rectangle.on.rectangle", shown ? "Ocultar flotante" : "Ver flotante", text: text) { toggleFloating() }
+            pill("ellipsis.circle", "Opciones", text: text) { showMenu() }
+        }
+        .frame(height: 22)
+    }
+
+    func tile(_ c: Card, _ now: Date) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let hue: Color = (c.hasData && c.level != nil) ? usageColor(c.level ?? 0).opacity(0.11) : Color.clear
+        return CardView(card: c, now: now, k: 1)
+            .frame(width: PopoverView.cardW, alignment: .topLeading)
+            .padding(PopoverView.pad)
+            .frame(maxHeight: .infinity, alignment: .topLeading)
+            .background(
+                ZStack {
+                    shape.fill(Color.white.opacity(0.055))
+                    shape.fill(LinearGradient(colors: [hue, Color.clear], startPoint: .top, endPoint: .center))
+                }
+            )
+            .overlay(shape.strokeBorder(Color.white.opacity(0.09), lineWidth: 0.5))
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Text("Uso de Claude").font(.system(size: 13, weight: .bold, design: .rounded)).foregroundColor(.white)
-                Spacer()
-                pill("arrow.clockwise", "Actualizar") { actions.refresh() }
-                let shown = floatingShown() || tick < 0
-                pill(shown ? "rectangle.slash" : "rectangle.on.rectangle", shown ? "Ocultar flotante" : "Ver flotante") { toggleFloating() }
-                pill("ellipsis.circle", "Opciones") { showMenu() }
+        TimelineView(.periodic(from: Date(), by: 20)) { ctx in
+            let now = ctx.date
+            let all = Service.allCases.map { model.card($0) }
+            let ready = all.filter { $0.hasData || !model.notSetUp.contains($0.service) }
+            let cards = ready.isEmpty ? all : ready
+            let missing = all.filter { c in !cards.contains { $0.service == c.service } }
+            let room = CGFloat(settings.cfg.width) - 2 * PopoverView.margin + PopoverView.gap
+            let maxCols = max(1, min(4, Int(room / (PopoverView.tileW + PopoverView.gap))))
+            MasonryLayout(tileWidth: PopoverView.tileW, gap: PopoverView.gap, maxColumns: maxCols,
+                          maxHeight: CGFloat(settings.cfg.height) - 80) {
+                ViewThatFits(in: .horizontal) {
+                    header(now, text: true)
+                    header(now, text: false)
+                }
+                .layoutValue(key: BandKey.self, value: 1)
+                ForEach(cards, id: \.service) { c in tile(c, now) }
+                if !missing.isEmpty {
+                    Text("Sin conectar: " + missing.map { $0.service.title }.joined(separator: " · ") + ". Se conectan en Opciones › Cuentas y claves.")
+                        .font(.system(size: 10)).foregroundColor(.white.opacity(0.45))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .layoutValue(key: BandKey.self, value: 2)
+                }
             }
-            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
-            WidgetView(model: model, settings: settings, actions: actions, onControlsRect: { _ in }, inPopover: true)
+            .padding(PopoverView.margin)
+            .fixedSize()
         }
-        .frame(width: settings.cfg.width)
         .background(Color(red: 0.11, green: 0.10, blue: 0.11).opacity(0.35))
     }
 }
@@ -1783,28 +2075,29 @@ struct FreeLayout: View {
 
     func h(_ i: Int) -> CGFloat { heights[i] ?? (60 + CGFloat(cards[i].lines.count) * 34) }
 
-    /// Tamaño de la cuadrícula a escala 1 con cierto número de columnas
-    func gridSize(_ cols: Int) -> CGSize {
+    /// Columnas que dan la mayor escala para este tamaño de ventana. Dentro de cada columna las tarjetas
+    /// van apiladas sin huecos (antes iban por filas y bajo las tarjetas cortas quedaba un vacío).
+    func arrange(_ size: CGSize) -> (split: [[Int]], k: CGFloat) {
         let n = cards.count
-        let rows = Int((Double(n) / Double(cols)).rounded(.up))
-        var hh: CGFloat = 0
-        for r in 0..<rows { hh += (r * cols..<min(n, (r + 1) * cols)).map(h).max() ?? 0 }
-        return CGSize(width: CGFloat(cols) * FreeLayout.cardW + CGFloat(cols - 1) * FreeLayout.gapX,
-                      height: hh + CGFloat(rows - 1) * FreeLayout.gapY + FreeLayout.foot)
+        guard n > 0 else { return ([], 1) }
+        let W = size.width - 2 * FreeLayout.side, H = size.height - topInset - 10
+        let hs = (0..<n).map(h)
+        var best: (split: [[Int]], k: CGFloat) = ([Array(0..<n)], 0)
+        for cols in 1...n {
+            let split = Columns.split(hs, cols, gap: FreeLayout.gapY)
+            let w = CGFloat(split.count) * FreeLayout.cardW + CGFloat(split.count - 1) * FreeLayout.gapX
+            let tall = (split.map { Columns.height($0, hs, gap: FreeLayout.gapY) }.max() ?? 0) + FreeLayout.foot
+            let k = min(W / w, H / max(1, tall))
+            if k > best.k { best = (split, k) }
+        }
+        return best
     }
 
     var body: some View {
         GeometryReader { g in
-            let n = max(1, cards.count)
-            let W = g.size.width - 2 * FreeLayout.side, H = g.size.height - topInset - 10
-            // Columnas que dan la mayor escala posible; la escala se aplica a letras, barras y personajes
-            let best = (1...n).map { cols -> (Int, CGFloat) in
-                let sz = gridSize(cols)
-                return (cols, min(W / sz.width, H / sz.height))
-            }.max { $0.1 < $1.1 } ?? (1, 1)
-            let cols = best.0
-            let k = min(2.4, max(0.35, best.1 * 0.98))
-            let rows = Int((Double(cards.count) / Double(cols)).rounded(.up))
+            let plan = arrange(g.size)
+            // La escala se aplica a letras, barras y personajes
+            let k = min(2.4, max(0.35, plan.k * 0.98))
             ZStack(alignment: .topLeading) {
                 // Medición invisible a escala 1
                 VStack(spacing: 0) {
@@ -1819,10 +2112,12 @@ struct FreeLayout: View {
                 .onPreferenceChange(CardHeightsKey.self) { heights = $0 }
 
                 VStack(alignment: .leading, spacing: FreeLayout.gapY * k) {
-                    ForEach(0..<rows, id: \.self) { r in
-                        HStack(alignment: .top, spacing: FreeLayout.gapX * k) {
-                            ForEach(Array(cards.enumerated()).filter { $0.offset / cols == r }, id: \.element.service) { item in
-                                card(item.element, k).frame(width: FreeLayout.cardW * k, alignment: .topLeading)
+                    HStack(alignment: .top, spacing: FreeLayout.gapX * k) {
+                        ForEach(Array(plan.split.enumerated()), id: \.offset) { col in
+                            VStack(alignment: .leading, spacing: FreeLayout.gapY * k) {
+                                ForEach(col.element.map { cards[$0] }, id: \.service) { c in
+                                    card(c, k).frame(width: FreeLayout.cardW * k, alignment: .topLeading)
+                                }
                             }
                         }
                     }
@@ -1834,6 +2129,55 @@ struct FreeLayout: View {
             .frame(width: g.size.width, height: g.size.height, alignment: .topLeading)
             .clipped()
         }
+    }
+}
+
+/// Tarjeta completa de un servicio: personaje, titular y sus líneas
+struct CardView: View {
+    let card: Card
+    let now: Date
+    var k: CGFloat = 1
+    var sprite: CGFloat = 46
+
+    var body: some View {
+        let c = card
+        let head: Color = c.hasData ? usageColor(c.level ?? 0) : .white.opacity(0.5)
+        VStack(alignment: .leading, spacing: 5 * k) {
+            HStack(alignment: .center, spacing: 8 * k) {
+                SpriteView(service: c.service, level: c.level, size: sprite * k)
+                VStack(alignment: .leading, spacing: 1 * k) {
+                    Text(c.service.title.uppercased())
+                        .font(.system(size: 9 * k, weight: .heavy)).tracking(0.8)
+                        .foregroundColor(c.service.color)
+                    Text(phrase(c, now))
+                        .font(.system(size: 11 * k, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white.opacity(0.9))
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                    HStack(alignment: .firstTextBaseline, spacing: 4 * k) {
+                        Text(c.headline)
+                            .font(.system(size: 23 * k, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundColor(head)
+                            .lineLimit(1).fixedSize()
+                        Text(c.caption)
+                            .font(.system(size: 9.5 * k, weight: .medium))
+                            .foregroundColor(.white.opacity(0.55))
+                            .lineLimit(2).minimumScaleFactor(0.8)
+                    }
+                }
+            }
+            if !c.hasData, let e = c.error {
+                Text(e).font(.system(size: 10.5 * k)).foregroundColor(.white.opacity(0.65))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(c.lines) { LineView(line: $0, now: now, k: k) }
+            if c.hasData, let e = c.error {
+                Text("⚠︎ " + e).font(.system(size: 9.5 * k)).foregroundColor(Color(red: 1, green: 0.7, blue: 0.4))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        // Siempre a su alto natural: si el contenedor apretaba un pelo, SwiftUI encogía la frase del personaje
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -1919,40 +2263,7 @@ struct WidgetView: View {
 
     // Tarjeta completa de un servicio
     func cardView(_ c: Card, _ now: Date, k: CGFloat, sprite: CGFloat = 46) -> some View {
-        VStack(alignment: .leading, spacing: 5 * k) {
-            HStack(alignment: .center, spacing: 8 * k) {
-                SpriteView(service: c.service, level: c.level, size: sprite * k)
-                VStack(alignment: .leading, spacing: 1 * k) {
-                    Text(c.service.title.uppercased())
-                        .font(.system(size: 9 * k, weight: .heavy)).tracking(0.8)
-                        .foregroundColor(c.service.color)
-                    Text(phrase(c, now))
-                        .font(.system(size: 11 * k, weight: .semibold, design: .rounded))
-                        .foregroundColor(.white.opacity(0.9))
-                        .lineLimit(1).minimumScaleFactor(0.7)
-                    HStack(alignment: .firstTextBaseline, spacing: 4 * k) {
-                        Text(c.headline)
-                            .font(.system(size: 23 * k, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundColor(headColor(c))
-                            .lineLimit(1).fixedSize()
-                        Text(c.caption)
-                            .font(.system(size: 9.5 * k, weight: .medium))
-                            .foregroundColor(.white.opacity(0.55))
-                            .lineLimit(2).minimumScaleFactor(0.8)
-                    }
-                }
-            }
-            if !c.hasData, let e = c.error {
-                Text(e).font(.system(size: 10.5 * k)).foregroundColor(.white.opacity(0.65))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            ForEach(c.lines) { LineView(line: $0, now: now, k: k) }
-            if c.hasData, let e = c.error {
-                Text("⚠︎ " + e).font(.system(size: 9.5 * k)).foregroundColor(Color(red: 1, green: 0.7, blue: 0.4))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
+        CardView(card: c, now: now, k: k, sprite: sprite)
     }
 
     func separator() -> some View { Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.5) }
@@ -2133,6 +2444,7 @@ struct WidgetView: View {
         Divider()
         Button("Iniciar sesión en claude.ai…") { actions.loginClaude() }
         Button("Iniciar sesión en OpenAI (saldo de la API)…") { actions.loginOpenAI() }
+        Button("Clave de la API de Claude (gasto del mes)…") { actions.anthropicKey() }
         Button("Clave de la API de Soniox…") { actions.sonioxKey() }
         Button("Clave de la API de ElevenLabs…") { actions.elevenKey() }
         Menu("Más opciones de Claude") {
@@ -2344,6 +2656,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         model.onChange = { [weak self] in
+            self?.adoptNewServices()
             self?.panels.forEach { $0.contentChanged() }
             self?.updateStatusItem()
             self?.writeSnapshot()
@@ -2391,6 +2704,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return [c]
     }
 
+    /// Los servicios añadidos después (API de Claude…) no se cuelan vacíos en los widgets que ya había:
+    /// entran solos, una vez, cuando tienen datos. Luego se quitan o ponen en «Qué muestra este widget».
+    func adoptNewServices() {
+        let d = UserDefaults.standard
+        for s in [Service.anthropic] where !d.bool(forKey: "adopted." + s.rawValue) && model.card(s).hasData {
+            d.set(true, forKey: "adopted." + s.rawValue)
+            for pc in panels where !pc.settings.cfg.services.contains(s) { pc.settings.toggle(s) }
+        }
+    }
+
     func saveConfigs() {
         if let data = try? JSONEncoder().encode(panels.map { $0.settings.cfg }) {
             UserDefaults.standard.set(data, forKey: "panels.v2")
@@ -2410,6 +2733,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             loginOpenAI: { PlatformSession.shared.showLogin() },
             sonioxKey: { [weak self] in DispatchQueue.main.async { self?.askSonioxKey() } },
             elevenKey: { [weak self] in DispatchQueue.main.async { self?.askElevenKey() } },
+            anthropicKey: { [weak self] in DispatchQueue.main.async { self?.askAnthropicKey() } },
             setKey: { [weak self] in DispatchQueue.main.async { self?.askSessionKey() } },
             clearKey: { [weak self] in
                 KeychainStore.delete()
@@ -2488,6 +2812,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.openai = Wallet(available: 7.30, used: 42.70, granted: 50, month: 3.10, source: "OpenAI")
         model.soniox = Wallet(available: 1.20, used: 18.80, granted: 20, month: 4.60, budget: 10, source: "Soniox")
         model.eleven = ElevenCredits(used: 61_250, limit: 100_000, resetAt: Date().addingTimeInterval(12 * 86400), window: 30 * 86400, tier: "creator")
+        model.anthropic = Wallet(month: 12.40, today: 0.85, source: "Anthropic")
         model.lastUpdate = now
         renderingShots = true
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -2510,19 +2835,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     print("[captura] \(layout) \(img.size)")
                 }
             }
-            // Desplegable de la barra de menús
-            var pc = PanelConfig(layout: .libre); pc.width = 780; pc.height = 470
+            // Desplegable de la barra de menús: con todo conectado, y con servicios sin conectar (salen en el pie)
+            var pc = PanelConfig(layout: .libre); pc.width = 1400; pc.height = 860
             let pst = PanelSettings(pc)
-            let pop = PopoverView(model: self.model, settings: pst, actions: self.actions(for: self.panels[0]),
-                                  floatingShown: { true }, toggleFloating: {}, showMenu: {})
-                .background(Color(red: 0.16, green: 0.15, blue: 0.17))
-            let pr = ImageRenderer(content: pop)
-            pr.scale = 2
-            if let img = pr.nsImage, let tiff = img.tiffRepresentation,
-               let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
-                try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("desplegable.png"))
-                print("[captura] desplegable \(img.size)")
+            func popShot(_ name: String) {
+                let pop = PopoverView(model: self.model, settings: pst, actions: self.actions(for: self.panels[0]),
+                                      floatingShown: { true }, toggleFloating: {}, showMenu: {})
+                    .background(Color(red: 0.16, green: 0.15, blue: 0.17))
+                let host = NSHostingController(rootView: pop)
+                host.view.layoutSubtreeIfNeeded()
+                print("[desplegable] \(name) fitting=\(host.view.fittingSize)")
+                let pr = ImageRenderer(content: pop)
+                pr.scale = 2
+                if let img = pr.nsImage, let tiff = img.tiffRepresentation,
+                   let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(name).png"))
+                    print("[captura] \(name) \(img.size)")
+                }
             }
+            popShot("desplegable")
+            self.model.anthropic = nil
+            self.model.eleven = nil
+            self.model.notSetUp = [.anthropic, .elevenlabs]
+            popShot("desplegable-4")
+            self.model.soniox = nil
+            self.model.openai = nil
+            self.model.notSetUp = [.anthropic, .elevenlabs, .soniox, .openai]
+            popShot("desplegable-2")
             // Los cuatro tamaños de la barra de menús, sobre fondo oscuro
             NSApp.appearance = NSAppearance(named: .darkAqua)
             for level in 0...4 {
@@ -2803,12 +3142,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let b = statusItem?.button else { return }
         if popover.isShown { popover.performClose(nil); return }
         let vf = (b.window?.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        // El desplegable mide lo que mide su contenido; aquí solo va lo máximo que cabe en esta pantalla
         var c = PanelConfig(layout: .libre)
-        c.services = Service.allCases   // el desplegable lo enseña todo
-        let n = Double(c.services.count)
-        c.width = min(Double(vf.width) - 40, n >= 4 ? 780 : n >= 2 ? 540 : 300)
-        c.height = min(Double(vf.height) - 90, n >= 4 ? 470 : 330)
-        popoverSettings.cfg = c
+        c.services = Service.allCases
+        c.width = Double(vf.width) - 40
+        c.height = Double(vf.height) - 30
+        if popoverSettings.cfg.width != c.width || popoverSettings.cfg.height != c.height { popoverSettings.cfg = c }
         if popover.contentViewController == nil, let first = panels.first {
             let view = PopoverView(model: model, settings: popoverSettings, actions: actions(for: first),
                                    floatingShown: { [weak self] in !(self?.minimized ?? true) },
@@ -2820,9 +3159,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                        self?.popover.performClose(nil)
                                        DispatchQueue.main.async { self?.showStatusMenu() }
                                    })
-            popover.contentViewController = NSHostingController(rootView: view)
+            let host = NSHostingController(rootView: view)
+            host.sizingOptions = [.preferredContentSize]   // si cambian los datos con el desplegable abierto, se reajusta
+            popover.contentViewController = host
         }
-        popover.contentSize = NSSize(width: c.width, height: c.height + 34)
+        if let v = popover.contentViewController?.view {
+            v.layoutSubtreeIfNeeded()
+            let fit = v.fittingSize
+            if fit.width > 100, fit.height > 60 { popover.contentSize = fit }
+        }
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
         // Si el dato tiene más de un minuto, se pide otro al abrir
@@ -2853,6 +3198,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         sizeItem.submenu = sizes
         menu.addItem(sizeItem)
+        // Cuentas y claves también desde la barra: con el flotante oculto no había forma de llegar a ellas
+        let keysItem = NSMenuItem(title: "Cuentas y claves", action: nil, keyEquivalent: "")
+        let keys = NSMenu()
+        add("Iniciar sesión en claude.ai…", #selector(loginClaudeAction), to: keys)
+        add("Iniciar sesión en OpenAI (saldo de la API)…", #selector(loginOpenAIAction), to: keys)
+        add("Clave de la API de Claude (gasto del mes)…", #selector(anthropicKeyAction), to: keys)
+        add("Clave de la API de Soniox…", #selector(sonioxKeyAction), to: keys)
+        add("Clave de la API de ElevenLabs…", #selector(elevenKeyAction), to: keys)
+        keysItem.submenu = keys
+        menu.addItem(keysItem)
         menu.addItem(.separator())
         add("Salir", #selector(quitAction))
         item.menu = menu
@@ -2861,6 +3216,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func popoverAction() { DispatchQueue.main.async { self.togglePopover() } }
+    @objc func loginClaudeAction() { DispatchQueue.main.async { WebSession.shared.showLogin() } }
+    @objc func loginOpenAIAction() { DispatchQueue.main.async { PlatformSession.shared.showLogin() } }
+    @objc func anthropicKeyAction() { DispatchQueue.main.async { self.askAnthropicKey() } }
+    @objc func sonioxKeyAction() { DispatchQueue.main.async { self.askSonioxKey() } }
+    @objc func elevenKeyAction() { DispatchQueue.main.async { self.askElevenKey() } }
     @objc func toggleFloatingAction() { if minimized { showAll() } else { minimize() } }
     @objc func statusSizeAction(_ sender: NSMenuItem) {
         statusPref = sender.tag
@@ -2878,6 +3238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let c = model.card(s)
             return [
                 "key": s.rawValue, "title": s.title, "sprite": s.sprite, "isAPI": s.isAPI,
+                "notSetUp": model.notSetUp.contains(s) && !c.hasData,
                 "hasData": c.hasData, "level": c.level ?? NSNull(), "headline": c.headline, "caption": c.caption,
                 "short": c.short, "compact": c.compact, "phrase": phrase(c, now), "error": c.error ?? NSNull(),
                 "lines": c.lines.map { l -> [String: Any] in
@@ -2929,6 +3290,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         KeychainStore.save(value)
         UserDefaults.standard.removeObject(forKey: "orgId")
         model.refresh()
+    }
+
+    func askAnthropicKey() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Clave de administrador de la API de Claude"
+        alert.informativeText = "Pega una clave de administrador (empieza por sk-ant-admin; se crea en la consola de Claude › Settings › Admin keys y solo existe si la cuenta es de organización). Con ella el widget lee el gasto del mes y el de hoy. Anthropic no da el saldo de créditos por API. Se guarda solo en este Mac. Déjala vacía para borrarla."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        field.placeholderString = "sk-ant-admin…"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Guardar")
+        alert.addButton(withTitle: "Cancelar")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty { Secret.delete(AnthropicAPI.account); model.anthropic = nil } else { Secret.save(value, AnthropicAPI.account) }
+        model.refreshAPIs(force: true)
+        let ok = NSAlert()
+        ok.messageText = value.isEmpty ? "Clave de la API de Claude borrada" : "Clave de la API de Claude guardada"
+        ok.informativeText = value.isEmpty ? "" : "Empieza por \(Secret.hint(AnthropicAPI.account)) y tiene \(value.count) caracteres." +
+            (value.hasPrefix("sk-ant-admin") ? "" : "\n\nOjo: no empieza por sk-ant-admin. Las claves normales (sk-ant-api…) no dan acceso al gasto.")
+        ok.runModal()
     }
 
     func askElevenKey() {
