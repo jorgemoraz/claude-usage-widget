@@ -2838,7 +2838,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Desplegable de la barra de menús: con todo conectado, y con servicios sin conectar (salen en el pie)
             var pc = PanelConfig(layout: .libre); pc.width = 1400; pc.height = 860
             let pst = PanelSettings(pc)
-            func popShot(_ name: String) {
+            @MainActor func popShot(_ name: String) {
                 let pop = PopoverView(model: self.model, settings: pst, actions: self.actions(for: self.panels[0]),
                                       floatingShown: { true }, toggleFloating: {}, showMenu: {})
                     .background(Color(red: 0.16, green: 0.15, blue: 0.17))
