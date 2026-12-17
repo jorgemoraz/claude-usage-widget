@@ -2100,8 +2100,11 @@ struct FreeLayout: View {
         for cols in 1...n {
             let split = Columns.split(hs, cols, gap: FreeLayout.gapY)
             let w = CGFloat(split.count) * FreeLayout.cardW + CGFloat(split.count - 1) * FreeLayout.gapX
-            let tall = (split.map { Columns.height($0, hs, gap: FreeLayout.gapY) }.max() ?? 0) + FreeLayout.foot
-            let k = min(W / w, H / max(1, tall))
+            // Debajo va la línea de «Actualizado…», que no baja de 8 puntos por pequeña que sea la escala
+            let tall = (split.map { Columns.height($0, hs, gap: FreeLayout.gapY) }.max() ?? 0) + FreeLayout.gapY
+            var k = min(W / w, (H - FreeLayout.foot) / max(1, tall))
+            let line = max(8, 8.5 * k) * 1.3
+            if line > FreeLayout.foot { k = min(k, (H - line) / max(1, tall)) }
             if k > best.k { best = (split, k) }
         }
         return best
@@ -2112,6 +2115,10 @@ struct FreeLayout: View {
             let plan = arrange(g.size)
             // La escala se aplica a letras, barras y personajes
             let k = min(2.4, max(0.35, plan.k * 0.98))
+            // Si manda el alto y sobra ancho, las tarjetas se ensanchan (las barras se alargan) para no dejar hueco a la derecha
+            let cols = CGFloat(max(1, plan.split.count))
+            let room = (g.size.width - 2 * FreeLayout.side - (cols - 1) * FreeLayout.gapX * k) / cols
+            let cardWidth = min(max(FreeLayout.cardW * k, room), FreeLayout.cardW * k * 1.6)
             ZStack(alignment: .topLeading) {
                 // Medición invisible a escala 1
                 VStack(spacing: 0) {
@@ -2130,7 +2137,7 @@ struct FreeLayout: View {
                         ForEach(Array(plan.split.enumerated()), id: \.offset) { col in
                             VStack(alignment: .leading, spacing: FreeLayout.gapY * k) {
                                 ForEach(col.element.map { cards[$0] }, id: \.service) { c in
-                                    card(c, k).frame(width: FreeLayout.cardW * k, alignment: .topLeading)
+                                    card(c, k).frame(width: cardWidth, alignment: .topLeading)
                                 }
                             }
                         }
